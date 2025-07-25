@@ -1,14 +1,17 @@
 import {
   Daytona,
+  DaytonaError,
   DaytonaConfig as DaytonaSDKConfig,
   Sandbox,
 } from "@daytonaio/sdk";
+import { v4 as uuidv4 } from 'uuid';
 
 // Define the interfaces we need from the SDK
 export interface SandboxExecutionResult {
-  exitCode: number;
-  stdout: string;
-  stderr: string;
+  exitCode?: number;
+  command?: string;
+  id?: string;
+  logsPromise?: Promise<void>;
 }
 
 export interface SandboxCommandOptions {
@@ -76,78 +79,37 @@ class DaytonaSandboxInstance implements SandboxInstance {
   get commands(): SandboxCommands {
     return {
       run: async (command: string, options?: SandboxCommandOptions) => {
-        const session = await this.workspace.process.getSession(
-          this.workspace.id
-        );
-        // Check if background execution is requested - not supported in Daytona
-        if (options?.background) {
-          const response = await this.workspace.process.executeSessionCommand(
-            session.sessionId, // sessionId - using a default session name
-            {
-              command: command,
-              runAsync: true, // run asynchronously for background execution
-            },
-            undefined // timeout - use default working directory
-          );
 
-          // Set up logging for the background command
-          this.workspace.process.getSessionCommandLogs(
-            session.sessionId,
-            response.cmdId!,
-            (chunk) => {
-              options?.onStdout?.(chunk);
-            }
-          );
+        const sessionId = uuidv4()
+        await this.workspace.process.createSession(sessionId)
 
-          // Wait for the command to complete
-          while (true) {
-            const commandInfo = await this.workspace.process.getSessionCommand(
-              session.sessionId,
-              response.cmdId!
-            );
+        console.log("[debug] executing command", command, sessionId)
+        const commandResponse = await this.workspace.process.executeSessionCommand(sessionId, {
+          command: command,
+          runAsync: true,
+        })
 
-            const exitCode = commandInfo.exitCode;
-            if (exitCode !== null && exitCode !== undefined) {
-              return {
-                exitCode: exitCode,
-                stdout: "Background command started successfully",
-                stderr: "", // SessionExecuteResponse doesn't have stderr
-              };
-            }
-
-            // Wait before checking again
-            await new Promise((resolve) => setTimeout(resolve, 500));
-          }
+        console.log("[debug] commandResponse", commandResponse)
+        if (!commandResponse.cmdId) {
+          throw new DaytonaError('Command ID is missing from executeSessionCommand response')
         }
 
-        try {
-          // Execute command using Daytona's process execution API
-          // Format: executeCommand(command, cwd?, env?, timeout?)
-          const response = await this.workspace.process.executeSessionCommand(
-            session.sessionId, // sessionId - using a default session name
-            {
-              command: command,
-              runAsync: false,
-            },
-            undefined // timeout - use default working directory
-          );
-
+        if (options?.background) {
+          console.log("[debug] running in background")
+          const logsPromise = this.workspace.process.getSessionCommandLogs(sessionId, commandResponse.cmdId, options?.onStdout || (() => {}))
+          console.log("[debug] logsPromise", logsPromise)
           return {
-            exitCode: response.exitCode || 0,
-            stdout: response.output || "",
-            stderr: "", // ExecuteResponse doesn't have stderr
-          };
-        } catch (error) {
-          const errorMessage =
-            error instanceof Error ? error.message : String(error);
-          if (options?.onStderr) {
-            options.onStderr(errorMessage);
+            id: commandResponse.cmdId,
+            command: command,
+            exitCode: commandResponse.exitCode,
+            logsPromise: logsPromise,
           }
-          return {
-            exitCode: 1,
-            stdout: "",
-            stderr: errorMessage,
-          };
+        } else {
+          console.log('[debug] running in foreground')
+          await this.workspace.process.getSessionCommandLogs(sessionId, commandResponse.cmdId, options?.onStdout || (() => {}))
+          console.log("[debug] command awaiting logs")
+          return await this.workspace.process.getSessionCommand(sessionId, commandResponse.cmdId)
+          
         }
       },
     };
